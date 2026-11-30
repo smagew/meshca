@@ -126,34 +126,76 @@ const EdgeLayer = L.Layer.extend({
     this.redraw();
   },
   onRemove(m) { this._canvas.remove(); m.off("moveend zoomend resize viewreset", this.redraw, this); },
+  // Every link remembers how far it has grown and how thick it is drawn, so changes are animated:
+  // a new link grows from its source towards its target, a vanishing one fades, thickness changes smoothly,
+  // and during playback light runs along the links in their direction.
   redraw() {
+    const m = this._map; if (!m || !state.data) return;
+    if (this._raf) return;
+    this._raf = requestAnimationFrame((now) => { this._raf = null; this.frame(now); });
+  },
+  frame(now) {
     const m = this._map; if (!m || !state.data) return;
     const size = m.getSize(), ratio = window.devicePixelRatio || 1, c = this._canvas;
     L.DomUtil.setPosition(c, m.containerPointToLayerPoint([0, 0]));
-    c.width = size.x * ratio; c.height = size.y * ratio; c.style.width = size.x + "px"; c.style.height = size.y + "px";
+    if (c.width !== size.x * ratio || c.height !== size.y * ratio) {
+      c.width = size.x * ratio; c.height = size.y * ratio; c.style.width = size.x + "px"; c.style.height = size.y + "px";
+    }
     const ctx = c.getContext("2d"); ctx.setTransform(ratio, 0, 0, ratio, 0, 0); ctx.clearRect(0, 0, size.x, size.y);
     this.geometry = [];
-    const focus = state.hover || state.selected, arrows = state.data.arrows;
-    const edges = [...state.visibleEdges].sort((a, b) => shown(a.mix) - shown(b.mix));   // thick ones on top
-    for (const e of edges) {
-      const s = state.nodes.get(e.source), t = state.nodes.get(e.target);
-      if (!s || !t || s.lat == null || t.lat == null) continue;
+    const anim = this.anim || (this.anim = new Map());
+    const focus = state.hover || state.selected, arrows = state.data.arrows, mode = state.mode;
+    if (this.animMode !== mode) { anim.clear(); this.animMode = mode; }
+    const visible = new Set();
+    for (const e of state.visibleEdges) {
+      const id = `${e.source}>${e.target}`; visible.add(id);
+      let st = anim.get(id);
+      if (!st || st.gone) { st = { born: now, w: 0, e }; anim.set(id, st); }
+      st.e = e; st.target = Math.min(11, 0.8 + 1.25 * Math.log(1 + shown(e.mix)));
+    }
+    for (const [id, st] of anim) if (!visible.has(id) && !st.gone) st.gone = now;
+    let busy = false;
+    const flow = !!timeline.playing;
+    const list = [...anim.values()].sort((a, b) => a.w - b.w);   // thick ones on top
+    for (const st of list) {
+      const e = st.e, s = state.nodes.get(e.source), t = state.nodes.get(e.target);
+      if (!s || !t || s.lat == null || t.lat == null) { anim.delete(`${e.source}>${e.target}`); continue; }
+      const fade = st.gone ? 1 - (now - st.gone) / 450 : 1;
+      if (fade <= 0) { anim.delete(`${e.source}>${e.target}`); continue; }
+      const raw = Math.min(1, (now - st.born) / 700), grow = 1 - Math.pow(1 - raw, 3);    // ease out
+      if (!st.gone) st.w += (st.target - st.w) * 0.18;
+      if (raw < 1 || st.gone || Math.abs(st.target - st.w) > 0.05) busy = true;
       const p0 = m.latLngToContainerPoint([s.lat, s.lon]), p1 = m.latLngToContainerPoint([t.lat, t.lon]);
       const g = curve(p0, p1, nodeRadius(s) + 2, nodeRadius(t) + (arrows ? 4 : 2), arrows ? 0.16 : 0.08);
       if (!g) continue;
-      const packets = shown(e.mix), width = Math.min(11, 0.8 + 1.25 * Math.log(1 + packets));
-      const lit = !focus || e.source === focus || e.target === focus;
+      const width = Math.max(0.6, st.w), lit = !focus || e.source === focus || e.target === focus;
       const mix = {}; for (const k of state.kinds) mix[k] = e.mix[k] || 0;
-      ctx.globalAlpha = lit ? (focus ? 0.95 : 0.75) : 0.06;
-      ctx.strokeStyle = ctx.fillStyle = COLOURS[dominant(mix)];
-      ctx.lineWidth = width; ctx.lineCap = "round";
+      const colour = COLOURS[dominant(mix)];
+      // the part grown so far: the curve from its start to t = grow (de Casteljau split)
+      const head = at(g, grow), part = { a: g.a, c: { x: g.a.x + (g.c.x - g.a.x) * grow, y: g.a.y + (g.c.y - g.a.y) * grow }, b: head };
+      ctx.globalAlpha = (lit ? (focus ? 0.95 : 0.75) : 0.06) * fade;
+      ctx.strokeStyle = ctx.fillStyle = colour; ctx.lineWidth = width; ctx.lineCap = "round";
       ctx.setLineDash(e.uncertain ? [Math.max(4, width * 1.6), Math.max(4, width * 1.4)] : []);
-      ctx.beginPath(); ctx.moveTo(g.a.x, g.a.y); ctx.quadraticCurveTo(g.c.x, g.c.y, g.b.x, g.b.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(part.a.x, part.a.y); ctx.quadraticCurveTo(part.c.x, part.c.y, part.b.x, part.b.y); ctx.stroke();
       ctx.setLineDash([]);
-      if (arrows) arrow(ctx, g, width);
-      this.geometry.push({ e, pts: sample(g, 16), width });
+      if (raw < 1) {                     // a bright tip while it grows
+        const glow = ctx.createRadialGradient(head.x, head.y, 0, head.x, head.y, width + 7);
+        glow.addColorStop(0, "#ffffff"); glow.addColorStop(0.35, colour); glow.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(head.x, head.y, width + 7, 0, 2 * Math.PI); ctx.fill();
+        ctx.fillStyle = colour;
+      }
+      if (arrows && grow > 0.58) arrow(ctx, g, width);
+      if (flow && lit && !st.gone && grow >= 1) {   // light running along the link, in its direction
+        ctx.globalAlpha = 0.55 * fade; ctx.strokeStyle = "#ffffff"; ctx.lineWidth = Math.max(1, width * 0.45);
+        ctx.setLineDash([2, 16]); ctx.lineDashOffset = -now / 28;
+        ctx.beginPath(); ctx.moveTo(g.a.x, g.a.y); ctx.quadraticCurveTo(g.c.x, g.c.y, g.b.x, g.b.y); ctx.stroke();
+        ctx.setLineDash([]); ctx.lineDashOffset = 0;
+        busy = true;
+      }
+      if (!st.gone) this.geometry.push({ e, pts: sample(g, 16), width });
     }
     ctx.globalAlpha = 1;
+    if (busy) this.redraw();
   },
   edgeAt(point) {
     let best = null, bestD = 7;
@@ -235,9 +277,10 @@ function applyFilters() {
   state.visibleNodes = state.mode === "live" ? new Set(d.nodes.filter((n) => n.lat != null).map((n) => n.id))
     : new Set(edges.flatMap((e) => [e.source, e.target]));
   if (state.mode === "path" && state.risks) d.nodes.forEach((n) => n.critical.length && state.visibleNodes.add(n.id));
+  const appeared = [];
   for (const [id, marker] of state.markers) {
     const on = state.visibleNodes.has(id);
-    if (on && !map.hasLayer(marker)) marker.addTo(map);
+    if (on && !map.hasLayer(marker)) { marker.addTo(map); appeared.push(marker); }
     if (!on && map.hasLayer(marker)) marker.remove();
   }
   // Inside a playback window the circles show what happened in the window.
@@ -245,6 +288,10 @@ function applyFilters() {
     if (!map.hasLayer(marker)) continue;
     const n = nodeNow(id), key = `${n.size}|${n.mix.adverts}|${n.mix.channel}|${n.mix.direct}|${n.mix.service}`;
     if (marker._key !== key) { marker.setIcon(pie(n)); marker._key = key; }
+  }
+  for (const marker of appeared) {          // only nodes that just appeared grow in
+    const el = marker.getElement(); if (!el) continue;
+    el.classList.add("appear"); setTimeout(() => el.classList.remove("appear"), 500);
   }
   updateLabels(); edgeLayer.redraw(); updateStats(); setFocus();
 }

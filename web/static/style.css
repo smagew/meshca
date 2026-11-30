@@ -179,3 +179,7 @@ code.proto {
 #tlLabel b { color: var(--text); }
 #tlChart { display: block; width: 100%; height: 56px; cursor: ew-resize; }
 @media (max-width: 720px) { #timeline { left: 12px; right: 12px; bottom: 8px; flex-wrap: wrap; } }
+
+/* a node that appears grows in */
+.node-icon.appear svg { animation: pop 0.45s ease-out; transform-origin: center; }
+@keyframes pop { from { transform: scale(0.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
