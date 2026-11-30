@@ -60,6 +60,21 @@
   <div id="cardBody"></div>
 </aside>
 
+<div id="timeline" data-modes="path talk">
+  <button id="play" type="button" aria-label="Проиграть" data-help="play">▶</button>
+  <select id="speed" data-help="speed"><option value="1">×1</option><option value="4" selected>×4</option><option value="16">×16</option></select>
+  <select id="win" data-help="win">
+    <option value="0" selected>весь период</option>
+    <option value="3600">окно 1 час</option>
+    <option value="21600">окно 6 часов</option>
+    <option value="86400">окно сутки</option>
+  </select>
+  <div class="tl-main">
+    <div id="tlLabel"></div>
+    <canvas id="tlChart" data-help="chart"></canvas>
+  </div>
+</div>
+
 <div id="tip" hidden></div>
 <div id="status"></div>
 

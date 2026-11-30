@@ -64,6 +64,8 @@ const state = {
   mode: "path", raw: {}, data: null, nodes: new Map(), markers: new Map(),
   kinds: new Set(Object.keys(KIND_NAMES)), min: 5, risks: false,
   hover: null, selected: null, visibleEdges: [], visibleNodes: new Set(),
+  window: null,          // {from, to} in seconds while playing back; null = the whole period
+  view: null,            // nodes and edges counted inside the window
 };
 
 // ---------- map ----------
@@ -223,7 +225,8 @@ function pie(n) {
 // ---------- drawing ----------
 function applyFilters() {
   const d = state.data; if (!d) return;
-  let edges = d.edges.filter((e) => shown(e.mix) >= state.min);
+  state.view = state.window && state.mode !== "live" ? timeline.view() : null;
+  let edges = (state.view ? state.view.edges : d.edges).filter((e) => shown(e.mix) >= state.min);
   if (state.mode === "path" && state.risks) {
     const crit = new Set(d.nodes.filter((n) => n.critical.length).map((n) => n.id));
     edges = edges.filter((e) => crit.has(e.source) || crit.has(e.target));
@@ -237,7 +240,18 @@ function applyFilters() {
     if (on && !map.hasLayer(marker)) marker.addTo(map);
     if (!on && map.hasLayer(marker)) marker.remove();
   }
+  // Inside a playback window the circles show what happened in the window.
+  for (const [id, marker] of state.markers) {
+    if (!map.hasLayer(marker)) continue;
+    const n = nodeNow(id), key = `${n.size}|${n.mix.adverts}|${n.mix.channel}|${n.mix.direct}|${n.mix.service}`;
+    if (marker._key !== key) { marker.setIcon(pie(n)); marker._key = key; }
+  }
   updateLabels(); edgeLayer.redraw(); updateStats(); setFocus();
+}
+// A node as it is now on the map: whole period, or counted inside the playback window.
+function nodeNow(id) {
+  const n = state.nodes.get(id);
+  return state.view && state.view.nodes.has(id) ? { ...n, ...state.view.nodes.get(id) } : state.view ? { ...n, size: 0, relayed: 0, heard: 0, mix: {} } : n;
 }
 
 function neighboursOf(id) {
@@ -322,7 +336,8 @@ const plural = (n, one, few, many) => {
   return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many;
 };
 const packetsWord = (n) => `${fmt(n)} ${plural(n, "пакет", "пакета", "пакетов")}`;
-const periodText = () => ({ 1: "за сутки", 7: "за 7 дней", 30: "за 30 дней" }[document.getElementById("days").value]);
+const periodText = () => (state.window && state.mode !== "live" ? `за ${timeline.windowText()}`
+  : { 1: "за сутки", 7: "за 7 дней", 30: "за 30 дней" }[document.getElementById("days").value]);
 
 function mixTable(mix) {
   const total = Object.values(mix).reduce((s, v) => s + (v || 0), 0);
@@ -402,6 +417,10 @@ const HELP = {
   risks: `<div class="t" style="color:${CRIT}">Только узлы, без которых кто-то пропадёт</div><p>Оставляет на карте только критичные узлы и их связи.</p><p>Критичный узел — тот, через который до нас идут <b>все</b> пакеты какого-то отправителя. Если он выключится, этот отправитель перестанет до нас доходить.</p><p>Так видно, на ком держится связь с дальними частями сети и где не хватает обходных путей.</p>`,
   "mode-live": `<div class="t">Сейчас в эфире</div><p>Живой показ: каждый новый пакет, который услышал наш observer, пролетает по карте своим путём.</p><p>Задержка — несколько секунд: пакет должен дойти до нас, записаться и разобраться.</p>`,
   perMin: `<div class="t">Пакетов за минуту</div><p>Сколько пакетов observer принял за последние 60 секунд. Одна передача может быть услышана несколько раз разными путями — каждый приём считается.</p>`,
+  play: `<div class="t">Проиграть</div><p>Окно поедет по времени от начала периода, и карта будет меняться: видно, как менялась активность и какие связи работали в разное время суток.</p>`,
+  speed: `<div class="t">Скорость</div><p>×1 — за полсекунды окно сдвигается на шестую часть своей длины; ×4 и ×16 — быстрее.</p>`,
+  win: `<div class="t">Окно</div><p>«Весь период» — карта за все дни сразу. 1 час, 6 часов, сутки — карта показывает только то, что было в выбранное окно; окно можно двигать по графику.</p>`,
+  chart: `<div class="t">Активность по времени</div><p>Высота — сколько пакетов дошло до нас в каждый отрезок, цвет — каких. Нажмите на график или тяните белую рамку — карта покажет это время.</p>`,
   stats: `<div class="t">Что сейчас на карте</div><p>Сколько узлов и связей показано с учётом фильтров и сколько всего есть за период.</p><p>«Не на карте» — узлы, место которых неизвестно: нет ни своих координат, ни соседей с координатами.</p>`,
 };
 let helpEl = null;
@@ -500,11 +519,12 @@ async function openLink(e) {
       <h3>Из чего состоит</h3>${kindsTable(counts, info)}
       <h3>Последние обмены</h3><div id="linkList"></div>`;
     const render = (type) => {
-      const items = e.items.filter((i) => type == null || String(i[1]) === String(type)).slice(0, 80);
+      const items = e.items.filter((i) => (type == null || String(i[1]) === String(type))
+        && (!state.window || (i[0] >= state.window.from && i[0] < state.window.to))).slice(0, 80);
       document.getElementById("linkList").innerHTML = `<table>${items.map((i) => {
         const [from, to] = i[2] ? [s, t] : [t, s];
         return `<tr><td class="when">${when(i[0])}</td><td>${esc(from.label)} → ${esc(to.label)}<div class="meta">${info(i[1])[1]} ${proto(i[1])}${i[3] ? " · " + esc(i[3]) : ""}</div>${i[4] ? `<div class="pkt">#${esc(i[4])}</div>` : ""}</td></tr>`;
-      }).join("")}</table>` + (e.items.length >= 150 ? `<div class="meta">показаны последние 150</div>` : "");
+      }).join("")}</table>` + (e.items.length > 80 ? `<div class="meta">показаны последние 80</div>` : "");
     };
     render(null); filterable(render); bindNodes();
     return;
@@ -515,7 +535,8 @@ async function openLink(e) {
   bindNodes();
   let data;
   try {
-    data = await (await fetch(`api/link?source=${encodeURIComponent(e.source)}&target=${encodeURIComponent(e.target)}&days=${document.getElementById("days").value}`)).json();
+    const range = state.window ? `&from=${state.window.from}&to=${state.window.to}` : "";
+    data = await (await fetch(`api/link?source=${encodeURIComponent(e.source)}&target=${encodeURIComponent(e.target)}&days=${document.getElementById("days").value}${range}`)).json();
   } catch { body.querySelector(".meta:last-child").textContent = "Не удалось загрузить"; return; }
   const counts = data.kinds.map((k) => ({ type: k.type, n: k.packets }));
   body.innerHTML = `<h2>${node(s)} → ${node(t)}</h2>
@@ -541,7 +562,7 @@ map.on("zoomend", setFocus);
 function closeCard() { state.selected = null; document.getElementById("card").hidden = true; setFocus(); }
 async function select(id) {
   state.selected = id; setFocus();
-  const n = state.nodes.get(id), card = document.getElementById("card"), body = document.getElementById("cardBody");
+  const n = state.nodes.has(id) ? nodeNow(id) : null, card = document.getElementById("card"), body = document.getElementById("cardBody");
   if (!n) return;
   card.hidden = false;
   const total = Object.values(n.mix).reduce((s, v) => s + v, 0) || 1;
@@ -550,7 +571,7 @@ async function select(id) {
     const o = state.nodes.get(e[other]);
     return `<tr><td class="link" data-id="${esc(e[other])}">${esc(o ? o.label : e[other])}</td><td class="n">${value(e)}</td></tr>`;
   }).join("") + (list.length > 12 ? `<tr><td colspan="2" class="meta">и ещё ${list.length - 12}</td></tr>` : "");
-  const edges = state.data.edges;
+  const edges = state.view ? state.view.edges : state.data.edges;
   let html = `<h2>${esc(n.label)}</h2><div class="meta">${esc(n.role || { unknown: "не определён: известно только начало ключа", observer: "наш observer", person: "известен только по имени в сообщениях" }[n.kind] || "")}</div>`;
   if (state.mode !== "talk") {
     const incoming = edges.filter((e) => e.target === id).sort((a, b) => b.packets - a.packets);
@@ -612,6 +633,7 @@ async function load(fit) {
     const raw = await res.json();
     if (mode !== state.mode) return;
     state.data = mode === "talk" ? fromTalk(raw) : fromPath(raw);
+    if (mode !== "live") await timeline.load(mode, days);
     document.getElementById("map").classList.toggle("live-base", mode === "live");
     state.nodes = new Map(state.data.nodes.map((n) => [n.id, n]));
     for (const m of state.markers.values()) m.remove();
@@ -619,7 +641,7 @@ async function load(fit) {
     for (const n of state.data.nodes) {
       if (n.lat == null) continue;
       const marker = L.marker([n.lat, n.lon], { icon: pie(n), riseOnHover: true, zIndexOffset: n.kind === "observer" ? 1000 : Math.round(n.size / 10) });
-      marker.on("mouseover", (ev) => { state.hover = n.id; setFocus(); showTip(nodeTip(n), ev.originalEvent.clientX, ev.originalEvent.clientY); });
+      marker.on("mouseover", (ev) => { state.hover = n.id; setFocus(); showTip(nodeTip(nodeNow(n.id)), ev.originalEvent.clientX, ev.originalEvent.clientY); });
       marker.on("mouseout", () => { state.hover = null; tip.hidden = true; setFocus(); });
       marker.on("click", () => select(n.id));
       state.markers.set(n.id, marker);
@@ -796,9 +818,163 @@ document.getElementById("pause").addEventListener("click", (ev) => {
   if (!live.paused) live.poll(false);
 });
 
+
+// ---------- playback: a window slides over the period, the map shows only what happened inside it ----------
+const timeline = {
+  mode: null, start: 0, end: 0, T: null, E: null, K: null, arrive: null,
+  async load(mode, days) {
+    this.mode = mode;
+    const edges = state.data.edges, index = new Map(edges.map((e, i) => [`${e.source}>${e.target}`, i]));
+    const rows = [];
+    if (mode === "path") {
+      const d = await (await fetch(`api/timeline?days=${days}`)).json();
+      for (const [dt, si, ti, k] of d.events) {
+        const i = index.get(`${d.ids[si]}>${d.ids[ti]}`);
+        if (i !== undefined) rows.push([d.start + dt, i, k, d.ids[ti] === "@observer"]);
+      }
+    } else {
+      const code = (t) => ({ adverts: 0, channel: 1, direct: 2, service: 3 }[typeKind(t)]);
+      edges.forEach((e, i) => {
+        const repeater = [state.nodes.get(e.source), state.nodes.get(e.target)].some((n) => n && n.role === "ретранслятор");
+        for (const it of e.items) rows.push([it[0], i, repeater && it[1] === 2 ? 3 : code(it[1]), true]);
+      });
+    }
+    rows.sort((a, b) => a[0] - b[0]);
+    this.T = Float64Array.from(rows, (r) => r[0]); this.E = Int32Array.from(rows, (r) => r[1]);
+    this.K = Uint8Array.from(rows, (r) => r[2]); this.arrive = Uint8Array.from(rows, (r) => (r[3] ? 1 : 0));
+    this.end = Date.now() / 1000; this.start = this.end - days * 86400;
+    if (state.window && (state.window.to <= this.start || state.window.from >= this.end)) this.setWindow(null);
+    this.draw();
+  },
+  first(t) { let lo = 0, hi = this.T.length; while (lo < hi) { const m = (lo + hi) >> 1; if (this.T[m] < t) lo = m + 1; else hi = m; } return lo; },
+  view() {
+    const KEYS = ["adverts", "channel", "direct", "service"], w = state.window, base = state.data.edges;
+    const counts = new Map();
+    for (let j = this.first(w.from), stop = this.first(w.to); j < stop; j++) {
+      let c = counts.get(this.E[j]); if (!c) counts.set(this.E[j], (c = [0, 0, 0, 0]));
+      c[this.K[j]]++;
+    }
+    const edges = [], nodes = new Map();
+    const add = (id, mix, total, field) => {
+      let n = nodes.get(id); if (!n) nodes.set(id, (n = { size: 0, relayed: 0, heard: 0, mix: { adverts: 0, channel: 0, direct: 0, service: 0 } }));
+      for (const k of KEYS) n.mix[k] += mix[k];
+      n[field] += total; n.size += total;
+    };
+    for (const [i, c] of counts) {
+      const e = base[i], mix = Object.fromEntries(KEYS.map((k, j) => [k, c[j]])), total = c[0] + c[1] + c[2] + c[3];
+      const items = e.items ? e.items.filter((it) => it[0] >= w.from && it[0] < w.to) : undefined;
+      const fwd = items ? items.filter((it) => it[2]).length : 0;
+      edges.push({ ...e, mix, packets: total, items: items || e.items, a_to_b: items ? fwd : e.a_to_b, b_to_a: items ? items.length - fwd : e.b_to_a,
+                   last: items && items.length ? items[0][0] : e.last });
+      if (this.mode === "path") {
+        add(e.source, mix, total, "relayed");
+        if (e.target === "@observer") add(e.target, mix, total, "heard");
+      } else { add(e.source, mix, total, "size"); add(e.target, mix, total, "size"); }
+    }
+    if (this.mode === "talk") for (const n of nodes.values()) n.size /= 2;   // added once per end above
+    return { edges, nodes };
+  },
+  setWindow(w) {
+    const was = !!state.window;
+    state.window = w;
+    if (!!w !== was) { slider.value = w ? 0 : DEFAULT_SLIDER[state.mode]; onSlider(); }   // short windows have few packets
+    applyFilters(); this.draw();
+    if (state.selected) select(state.selected);
+  },
+  windowText() {
+    const w = state.window, f = (t, withDay) => new Date(t * 1000).toLocaleString("ru-RU", withDay ? { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
+    const sameDay = new Date(w.from * 1000).toDateString() === new Date((w.to - 1) * 1000).toDateString();
+    return `${f(w.from, true)} – ${f(w.to, !sameDay)}`;
+  },
+  draw() {
+    const c = document.getElementById("tlChart"), label = document.getElementById("tlLabel");
+    if (!this.T || c.offsetParent === null) return;
+    const width = c.clientWidth, height = c.clientHeight, ratio = window.devicePixelRatio || 1;
+    c.width = width * ratio; c.height = height * ratio;
+    const ctx = c.getContext("2d"); ctx.setTransform(ratio, 0, 0, ratio, 0, 0); ctx.clearRect(0, 0, width, height);
+    const axis = 14, plot = height - axis, bins = Math.max(20, Math.floor(width / 3)), span = this.end - this.start, bin = span / bins;
+    const hist = Array.from({ length: bins }, () => [0, 0, 0, 0]);
+    for (let j = this.first(this.start); j < this.T.length; j++) {
+      if (!this.arrive[j]) continue;      // the curve counts packets that reached us, not every hop
+      const b = Math.floor((this.T[j] - this.start) / bin); if (b >= 0 && b < bins) hist[b][this.K[j]]++;
+    }
+    const max = Math.max(1, ...hist.map((h) => h[0] + h[1] + h[2] + h[3]));
+    const colours = [COLOURS.adverts, COLOURS.channel, COLOURS.direct, COLOURS.service], bw = width / bins;
+    hist.forEach((h, b) => {
+      let y = plot;
+      h.forEach((v, k) => { if (!v) return; const hgt = (v / max) * (plot - 2); ctx.fillStyle = colours[k]; ctx.globalAlpha = 0.85; ctx.fillRect(b * bw, y - hgt, Math.max(1, bw - 0.6), hgt); y -= hgt; });
+    });
+    ctx.globalAlpha = 1;
+    // midnights
+    ctx.fillStyle = "#8b95a3"; ctx.font = "10.5px " + getComputedStyle(document.body).fontFamily; ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    const day = new Date(this.start * 1000); day.setHours(24, 0, 0, 0);
+    const step = span > 10 * 86400 ? 3 : 1;
+    for (let t = day.getTime() / 1000, i = 0; t < this.end; t += 86400, i++) {
+      const x = ((t - this.start) / span) * width;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, plot); ctx.stroke();
+      if (i % step === 0) ctx.fillText(new Date(t * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "short" }), x + 3, height - 2);
+    }
+    const w = state.window;
+    if (w) {
+      const x0 = ((w.from - this.start) / span) * width, x1 = ((w.to - this.start) / span) * width;
+      ctx.fillStyle = "rgba(255,255,255,0.13)"; ctx.fillRect(x0, 0, Math.max(2, x1 - x0), plot);
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.strokeRect(x0, 0.75, Math.max(2, x1 - x0), plot - 1.5);
+      let n = 0; for (let j = this.first(w.from), stop = this.first(w.to); j < stop; j++) n += this.arrive[j];
+      label.innerHTML = `<b>${this.windowText()}</b> · ${fmt(n)} ${this.mode === "path" ? plural(n, "пакет дошёл", "пакета дошло", "пакетов дошло") + " до нас" : plural(n, "обмен", "обмена", "обменов")}`;
+    } else {
+      label.innerHTML = `Весь период. Выберите окно или нажмите на график — карта покажет только это время.`;
+    }
+  },
+  timeAt(x) { const c = document.getElementById("tlChart"); return this.start + (x / c.clientWidth) * (this.end - this.start); },
+  playing: null,
+  play() {
+    if (this.playing) return this.pause();
+    if (!state.window) document.getElementById("win").value = "3600", this.place(this.start);
+    else if (state.window.to >= this.end) this.place(this.start);
+    document.getElementById("play").classList.add("on"); document.getElementById("play").textContent = "⏸";
+    this.playing = setInterval(() => {
+      const w = state.window, len = w.to - w.from, step = (len / 6) * +document.getElementById("speed").value;
+      if (w.to >= this.end) return this.pause();
+      this.setWindow({ from: w.from + step, to: Math.min(this.end, w.to + step) });
+    }, 500);
+  },
+  pause() { clearInterval(this.playing); this.playing = null; document.getElementById("play").classList.remove("on"); document.getElementById("play").textContent = "▶"; },
+  place(from) {
+    const len = +document.getElementById("win").value || 3600;
+    const f = Math.max(this.start, Math.min(this.end - len, from));
+    this.setWindow({ from: f, to: f + len });
+  },
+};
+document.getElementById("play").addEventListener("click", () => timeline.play());
+document.getElementById("win").addEventListener("change", (ev) => {
+  const len = +ev.target.value;
+  if (!len) { timeline.pause(); return timeline.setWindow(null); }
+  const mid = state.window ? (state.window.from + state.window.to) / 2 : timeline.end - len / 2;
+  timeline.place(mid - len / 2);
+});
+{
+  const chart = document.getElementById("tlChart");
+  let drag = null;
+  const at = (ev) => timeline.timeAt(ev.clientX - chart.getBoundingClientRect().left);
+  chart.addEventListener("pointerdown", (ev) => {
+    chart.setPointerCapture(ev.pointerId);
+    const t = at(ev), w = state.window;
+    if (!w) { if (document.getElementById("win").value === "0") document.getElementById("win").value = "3600"; timeline.place(t - (+document.getElementById("win").value) / 2); }
+    else if (t < w.from || t > w.to) timeline.place(t - (w.to - w.from) / 2);
+    drag = { t, from: state.window.from };
+  });
+  chart.addEventListener("pointermove", (ev) => {
+    if (!drag) return;
+    const t = at(ev); timeline.place(drag.from + (t - drag.t));
+  });
+  chart.addEventListener("pointerup", () => (drag = null));
+  window.addEventListener("resize", () => timeline.draw());
+}
+
 document.querySelectorAll(".modes button").forEach((b) => b.addEventListener("click", () => {
   if (state.mode === b.dataset.mode) return;
   state.mode = b.dataset.mode; state.selected = null; document.getElementById("card").hidden = true;
+  timeline.pause(); state.window = null; document.getElementById("win").value = "0";
   slider.value = DEFAULT_SLIDER[state.mode]; onSlider();
   showMode(); saveView(); load(false);
   state.mode === "live" ? live.start() : live.stop();

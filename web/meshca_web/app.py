@@ -5,6 +5,7 @@ network only, like the dashboards: there is no login.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import mimetypes
@@ -74,19 +75,23 @@ WITH hop AS (
     SELECT a.packet_hash, a.reception_id FROM v_hop_resolved a
     JOIN v_hop_resolved b ON b.reception_id = a.reception_id AND b.position = a.position + 1
     WHERE a.node_id = %(source)s AND b.node_id = %(target)s AND a.received_at > now() - make_interval(days => %(days)s)
+      AND a.received_at >= to_timestamp(%(t0)s) AND a.received_at < to_timestamp(%(t1)s)
     UNION ALL
     SELECT packet_hash, reception_id FROM v_hop_resolved
     WHERE %(target)s = '@observer' AND node_id = %(source)s AND from_end = 0
       AND received_at > now() - make_interval(days => %(days)s)
+      AND received_at >= to_timestamp(%(t0)s) AND received_at < to_timestamp(%(t1)s)
 ), pkt AS (
     SELECT packet_hash, min(reception_id) AS reception_id FROM hop GROUP BY packet_hash
 )
 """
 
 
-def load_link(conn: psycopg.Connection, source: str, target: str, days: int) -> dict:
-    """What exactly passed from source to target on the way to the observer: kinds and the latest packets."""
-    args = {"source": source, "target": target, "days": days}
+def load_link(conn: psycopg.Connection, source: str, target: str, days: int,
+              t0: float = 0, t1: float = 4102444800) -> dict:
+    """What exactly passed from source to target on the way to the observer: kinds and the latest packets.
+    t0, t1: an optional time window (Unix seconds) inside the period, for playback."""
+    args = {"source": source, "target": target, "days": days, "t0": t0, "t1": t1}
     kinds = conn.execute(LINK_SQL + """
         SELECT p.payload_type, count(*) FROM pkt JOIN packet p ON p.hash = pkt.packet_hash
         GROUP BY 1 ORDER BY 2 DESC""", args).fetchall()
@@ -165,6 +170,40 @@ def load_live(conn: psycopg.Connection, after: int) -> dict:
     return {"packets": packets, "cursor": cursor}
 
 
+TIMELINE_SQL = """
+WITH step AS (
+    SELECT a.packet_hash, a.received_at, a.node_id AS source, b.node_id AS target
+    FROM v_hop_resolved a JOIN v_hop_resolved b ON b.reception_id = a.reception_id AND b.position = a.position + 1
+    WHERE a.received_at > now() - make_interval(days => %(days)s)
+    UNION ALL
+    SELECT packet_hash, received_at, node_id, '@observer' FROM v_hop_resolved
+    WHERE from_end = 0 AND received_at > now() - make_interval(days => %(days)s)
+)
+SELECT extract(epoch FROM min(s.received_at))::bigint, s.source, s.target, p.payload_type
+FROM step s JOIN packet p ON p.hash = s.packet_hash
+WHERE s.source <> s.target
+GROUP BY s.packet_hash, s.source, s.target, p.payload_type
+ORDER BY 1
+"""
+KIND_CODE = {4: 0, 5: 1, 6: 1, 2: 2, 3: 2, 0: 3, 1: 3, 7: 3, 8: 3}     # adverts, channel, direct, service
+
+
+def load_timeline(conn: psycopg.Connection, days: int) -> dict:
+    """Every hop of every packet with its time, for playing the path map back: compact, the page aggregates it."""
+    ids: dict[str, int] = {}
+    events = []
+    for at, source, target, kind in conn.execute(TIMELINE_SQL, {"days": days}).fetchall():
+        code = KIND_CODE.get(kind)
+        if code is None:
+            continue
+        si = ids.setdefault(source, len(ids))
+        ti = ids.setdefault(target, len(ids))
+        events.append((at, si, ti, code))
+    start = events[0][0] if events else 0
+    return {"days": days, "start": start, "ids": list(ids), "kinds": ["adverts", "channel", "direct", "service"],
+            "events": [[at - start, si, ti, code] for at, si, ti, code in events]}
+
+
 def load_node(conn: psycopg.Connection, node_id: str) -> dict:
     row = conn.execute(
         "SELECT name, node_role_name(role), lat, lon, first_seen, last_seen, advert_count FROM node WHERE pubkey = %s",
@@ -192,7 +231,14 @@ class Handler(BaseHTTPRequestHandler):
         log.debug("%s " + fmt, self.address_string(), *args)
 
     def _send(self, status: int, body: bytes, kind: str, cache: str = "no-store") -> None:
+        # The playback data runs to megabytes; compressed it is several times smaller.
+        packed = len(body) > 2048 and "gzip" in self.headers.get("Accept-Encoding", "") and not kind.startswith("image/")
+        if packed:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status)
+        if packed:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
@@ -218,6 +264,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "days must be a number"}, 400)
                 with connect() as conn:
                     return self._json(load_graph(conn, days) if url.path == "/api/graph" else load_talk(conn, days))
+            if url.path == "/api/timeline":
+                try:
+                    days = min(MAX_DAYS, max(1, int(query.get("days", ["7"])[0])))
+                except ValueError:
+                    return self._json({"error": "days must be a number"}, 400)
+                with connect() as conn:
+                    return self._json(load_timeline(conn, days))
             if url.path == "/api/live":
                 try:
                     after = int(query.get("after", ["0"])[0])
@@ -233,8 +286,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": "days must be a number"}, 400)
                 if not source or not target or max(len(source), len(target)) > 80:
                     return self._json({"error": "source and target are required"}, 400)
+                try:
+                    t0 = float(query.get("from", ["0"])[0])
+                    t1 = float(query.get("to", ["4102444800"])[0])
+                except ValueError:
+                    return self._json({"error": "from and to must be numbers"}, 400)
                 with connect() as conn:
-                    return self._json(load_link(conn, source, target, days))
+                    return self._json(load_link(conn, source, target, days, t0, t1))
             if url.path == "/api/node":
                 node_id = query.get("id", [""])[0]
                 if not node_id or len(node_id) > 80:

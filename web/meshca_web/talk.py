@@ -213,7 +213,7 @@ def build(direct: list[DirectPacket], messages: list[ChannelMessage], nodes: dic
         "links": [{"a": l.a, "b": l.b, "messages": l.messages, "service": l.service, "channel": l.channel,
                    "a_to_b": l.a_to_b, "b_to_a": l.b_to_a, "last": l.last, "channels": sorted(l.channels),
                    "uncertain": l.uncertain,
-                   "items": [list(i) for i in sorted(l.items, key=lambda i: -i[0])[:150]]}
+                   "items": [list(i) for i in sorted(l.items, key=lambda i: -i[0])]}
                   for l in sorted(links.values(), key=lambda l: (l.a, l.b))],
         "unplaced": sum(1 for e in out_nodes if e["lat"] is None),
     }

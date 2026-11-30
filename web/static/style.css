@@ -162,3 +162,20 @@ code.proto {
 #feed li .who { color: #cdd3dc; margin-top: 1px; }
 @keyframes arrive { from { background: rgba(255, 255, 255, 0.12); } to { background: transparent; } }
 .live-base .leaflet-marker-icon { opacity: 0.55; }
+
+/* playback timeline */
+#timeline {
+  position: fixed; z-index: 1000; left: 324px; right: 64px; bottom: 12px; display: flex; gap: 8px; align-items: flex-end;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; backdrop-filter: blur(8px);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+}
+#timeline select { background: #1b2028; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px; font: 12.5px var(--font); }
+#play {
+  width: 34px; height: 34px; border-radius: 50%; border: 0; background: #2f6fe0; color: #fff; font-size: 14px; cursor: pointer; flex: none;
+}
+#play.on { background: #c8792a; }
+#timeline .tl-main { flex: 1; min-width: 0; }
+#tlLabel { font-size: 12.5px; color: var(--muted); margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tlLabel b { color: var(--text); }
+#tlChart { display: block; width: 100%; height: 56px; cursor: ew-resize; }
+@media (max-width: 720px) { #timeline { left: 12px; right: 12px; bottom: 8px; flex-wrap: wrap; } }
